@@ -85,6 +85,13 @@ Some Java applications may present themselves as a blank screen by default with 
 For most GTK and Qt apps, xwayland-satellite should automatically scale them properly. Note that for mixed DPI monitor setups, satellite will choose
 the smallest monitor's DPI, meaning apps may have small text on other monitors.
 
+If a client draws at a known fixed scale, set `XWAYLAND_SATELLITE_CLIENT_SCALE=class:factor`
+before starting satellite. Use the second string in `WM_CLASS` (case sensitive).
+For example, set `XWAYLAND_SATELLITE_CLIENT_SCALE=steam:1.875` for satellite and
+`STEAM_FORCE_DESKTOPUI_SCALING=1.875` for Steam. The compositor then displays the same
+logical window size at each monitor's scale. Use the highest monitor scale to avoid upscaling.
+This option accepts one class. It does not change the global DPI.
+
 Other miscellaneous apps (such as Wine apps) may have small text on HiDPI displays. It is application dependent on getting apps to scale properly with satellite,
 so you will have to figure out what app specific config needs to be set. See [the Arch Wiki on HiDPI](https://wiki.archlinux.org/title/HiDPI) for a good place start.
 

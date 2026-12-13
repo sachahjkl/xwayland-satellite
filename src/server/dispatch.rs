@@ -388,7 +388,10 @@ impl<S: X11Selection>
                         client,
                         server,
                         viewport,
-                        scale: SurfaceScaleFactor(state.current_scale),
+                        scale: SurfaceScaleFactor {
+                            output: state.current_scale,
+                            client: None,
+                        },
                     },
                 );
                 if let Some(f) = fractional {
@@ -1108,7 +1111,10 @@ impl<S: X11Selection> Dispatch<LockedPointerServer, Entity> for InnerServerState
                 // amount. So we need to divide the cursor position from Xwayland by the surface scale
                 // to get where the cursor should actually be positioned.
 
-                client.set_cursor_position_hint(surface_x / scale.0, surface_y / scale.0);
+                client.set_cursor_position_hint(
+                    surface_x / scale.density(),
+                    surface_y / scale.density(),
+                );
             }
             lp::Request::Destroy => {
                 {

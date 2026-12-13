@@ -499,6 +499,7 @@ pub struct InnerServerState<S: X11Selection> {
     updated_outputs: Vec<Entity>,
     new_scale: Option<f64>,
     current_scale: f64,
+    client_scale: Option<(String, f64)>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     /// Cursor-shape equivalent of the X cursor currently displayed, from its
     /// XFixes name. `None` when it has no name or no equivalent.
@@ -622,6 +623,17 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             updated_outputs: Vec::new(),
             new_scale: None,
             current_scale: 1.0,
+            client_scale: {
+                let _guard = crate::env_read_guard();
+                std::env::var("XWAYLAND_SATELLITE_CLIENT_SCALE")
+                    .ok()
+                    .and_then(|rule| {
+                        let (class, value) = rule.rsplit_once(':')?;
+                        let density = value.parse::<f64>().ok()?;
+                        (!class.is_empty() && (0.5..=8.0).contains(&density))
+                            .then(|| (class.to_owned(), density))
+                    })
+            },
             cursor_shape_manager,
             x_cursor_shape: None,
             decoration_manager,
@@ -725,7 +737,7 @@ impl<C: XConnection> ServerState<C> {
                     let mut surfaces = vec![];
                     for (surface, (OnOutput(s_output), surface_scale)) in surface_query.iter() {
                         if s_output == output {
-                            surface_scale.0 = output_scale.get();
+                            surface_scale.output = output_scale.get();
                             surfaces.push(surface);
                         }
                     }
@@ -1003,9 +1015,19 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         let mut win = data.get::<&mut WindowData>().unwrap();
 
         let class = win.attrs.class.insert(class);
-        if let Some(role) = data.get::<&SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                data.toplevel.set_app_id(class.to_string());
+        let Some(role) = data.get::<&SurfaceRole>() else {
+            return;
+        };
+        if let SurfaceRole::Toplevel(Some(toplevel)) = &*role {
+            toplevel.toplevel.set_app_id(class.to_string());
+            let mut scale = data.get::<&mut SurfaceScaleFactor>().unwrap();
+            let density = self.density_for(class);
+            if scale.client != density {
+                scale.client = density;
+                drop(scale);
+                drop(role);
+                drop(win);
+                update_surface_viewport(&self.world, self.world.query_one(data.entity()).unwrap());
             }
         }
     }
@@ -1048,7 +1070,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             debug!("setting {window:?} hints {hints:?}");
             let mut query = data.query::<(&SurfaceRole, &SurfaceScaleFactor)>();
             if let Some((SurfaceRole::Toplevel(Some(data)), scale_factor)) = query.get() {
-                event::update_size_hints(data, &hints, scale_factor.0);
+                event::update_size_hints(data, &hints, scale_factor.density());
             }
             win.attrs.size_hints = Some(hints);
         }
@@ -1146,12 +1168,14 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         match role {
             SurfaceRole::Popup(Some(popup)) => {
                 popup.positioner.set_offset(
-                    ((event.x() as i32 - win.output_offset.x) as f64 / scale_factor.0) as i32,
-                    ((event.y() as i32 - win.output_offset.y) as f64 / scale_factor.0) as i32,
+                    ((event.x() as i32 - win.output_offset.x) as f64 / scale_factor.density())
+                        as i32,
+                    ((event.y() as i32 - win.output_offset.y) as f64 / scale_factor.density())
+                        as i32,
                 );
                 popup.positioner.set_size(
-                    1.max((event.width() as f64 / scale_factor.0) as i32),
-                    1.max((event.height() as f64 / scale_factor.0) as i32),
+                    1.max((event.width() as f64 / scale_factor.density()) as i32),
+                    1.max((event.height() as f64 / scale_factor.density()) as i32),
                 );
                 popup.popup.reposition(&popup.positioner, 0);
             }
@@ -1507,6 +1531,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         is_toplevel
     }
 
+    fn density_for(&self, class: &str) -> Option<f64> {
+        let (name, density) = self.client_scale.as_ref()?;
+        (name == class).then_some(*density)
+    }
+
     fn create_toplevel(
         &mut self,
         entity: Entity,
@@ -1521,12 +1550,30 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         let toplevel = xdg.get_toplevel(&self.qh, entity);
+        let group = window.attrs.group.and_then(|win| {
+            let id = self.windows.get(&win).copied()?;
+            Some(self.world.get::<&WindowData>(id).unwrap())
+        });
+        let class = window
+            .attrs
+            .class
+            .as_ref()
+            .or(group.as_ref().and_then(|g| g.attrs.class.as_ref()));
+        if let Some(class) = class {
+            toplevel.set_app_id(class.to_string());
+        }
+        let client = class.and_then(|name| self.density_for(name));
+        self.world
+            .get::<&mut SurfaceScaleFactor>(entity)
+            .unwrap()
+            .client = client;
+        let logical = |pixels: i32| (pixels as f64 / client.unwrap_or(1.0)) as i32;
         if let Some(hints) = &window.attrs.size_hints {
             if let Some(min) = &hints.min_size {
-                toplevel.set_min_size(min.width, min.height);
+                toplevel.set_min_size(logical(min.width), logical(min.height));
             }
             if let Some(max) = &hints.max_size {
-                toplevel.set_max_size(max.width, max.height);
+                toplevel.set_max_size(logical(max.width), logical(max.height));
             }
         }
         // Application splash windows are usually startup displays, so reporting their dimensions
@@ -1535,22 +1582,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         // https://yalter.github.io/niri/Floating-Windows.html
         if splash {
             let dims = window.attrs.dims;
-            toplevel.set_min_size(dims.width.into(), dims.height.into());
-            toplevel.set_max_size(dims.width.into(), dims.height.into());
+            let width = logical(dims.width.into()).max(1);
+            let height = logical(dims.height.into()).max(1);
+            toplevel.set_min_size(width, height);
+            toplevel.set_max_size(width, height);
         }
 
-        let group = window.attrs.group.and_then(|win| {
-            let id = self.windows.get(&win).copied()?;
-            Some(self.world.get::<&WindowData>(id).unwrap())
-        });
-        if let Some(class) = window
-            .attrs
-            .class
-            .as_ref()
-            .or(group.as_ref().and_then(|g| g.attrs.class.as_ref()))
-        {
-            toplevel.set_app_id(class.to_string());
-        }
         if let Some(title) = window
             .attrs
             .title
@@ -1661,7 +1698,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .unwrap();
         let (parent_window, parent_scale, parent_role) = parent_query.get().unwrap();
         let parent_dims = parent_window.attrs.dims;
-        let initial_scale = parent_scale.0;
+        let initial_scale = parent_scale.density();
         *scale = *parent_scale;
 
         debug!(

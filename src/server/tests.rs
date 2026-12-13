@@ -3146,6 +3146,84 @@ fn scaled_pointer_lock_position_hint() {
 }
 
 #[test]
+fn fixed_client_density_across_fractional_outputs() {
+    use wayland_client::protocol::wl_pointer::Event;
+
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+    f.satellite.client_scale = Some(("fixed".into(), 1.875));
+    let comp = f.compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let (_, low) = f.new_output(0, 0);
+    let (_, high) = f.new_output(2048, 0);
+    let window = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        window,
+        false,
+        WindowData {
+            mapped: true,
+            dims: WindowDims {
+                width: 1500,
+                height: 1125,
+                ..Default::default()
+            },
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.satellite.set_win_class(window, "fixed".into());
+    f.map_window(&comp, window, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    f.testwl.focus_toplevel(id);
+    let fractional = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .fractional
+        .clone()
+        .unwrap();
+    for (output, scale) in [(&low, 150), (&high, 225), (&low, 150)] {
+        f.testwl.move_surface_to_output(id, output);
+        fractional.preferred_scale(scale);
+        f.testwl.configure_toplevel(id, 800, 600, vec![]);
+        f.run();
+        f.run();
+        let dims = f.connection().window(window).dims;
+        assert_eq!((dims.width, dims.height), (1500, 1125));
+        let viewport = f
+            .testwl
+            .get_surface_data(id)
+            .unwrap()
+            .viewport
+            .as_ref()
+            .unwrap();
+        assert_eq!((viewport.width, viewport.height), (800, 600));
+    }
+    assert_eq!(f.satellite.current_scale, 1.25);
+    f.testwl.move_pointer_to(id, 400.0, 200.0);
+    f.run();
+    f.run();
+    assert!(pointer.data.events.lock().unwrap().iter().any(|e| matches!(e,
+        Event::Enter { surface_x, surface_y, .. } if (*surface_x, *surface_y) == (750.0, 375.0)
+    )));
+    let popup = PopupBuilder::new(Window::new(2), window, id)
+        .x(75)
+        .y(75)
+        .width(150)
+        .height(150)
+        .scale(1.875);
+    f.create_popup(&comp, popup);
+
+    f.satellite.set_win_class(window, "other".into());
+    f.testwl.configure_toplevel(id, 800, 600, vec![]);
+    f.run();
+    f.run();
+    assert_eq!(f.connection().window(window).dims.width, 1000);
+}
+
+#[test]
 fn disconnected_output_rescaling() {
     let mut f = TestFixture::new_pre_connect(|testwl| {
         testwl.enable_fractional_scale();

@@ -49,7 +49,16 @@ use wayland_server::protocol::{
 };
 
 #[derive(Copy, Clone)]
-pub(super) struct SurfaceScaleFactor(pub f64);
+pub(super) struct SurfaceScaleFactor {
+    pub output: f64,
+    pub client: Option<f64>,
+}
+
+impl SurfaceScaleFactor {
+    pub fn density(self) -> f64 {
+        self.client.unwrap_or(self.output)
+    }
+}
 
 /// Pixel size of a buffer, recorded when Xwayland creates it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -192,7 +201,7 @@ impl Event for SurfaceEvents {
                         factor
                     );
 
-                    entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
+                    entity.get::<&mut SurfaceScaleFactor>().unwrap().output = factor;
 
                     if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
                         if update_output_scale(
@@ -321,7 +330,7 @@ impl SurfaceEvents {
 
                     if state.fractional_scale.is_none() {
                         let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
-                        data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
+                        data.get::<&mut SurfaceScaleFactor>().unwrap().output = output_scale;
                         drop(query);
                         update_surface_viewport(
                             &state.world,
@@ -331,7 +340,7 @@ impl SurfaceEvents {
                         let scale = data.get::<&SurfaceScaleFactor>().unwrap();
                         if update_output_scale(
                             state.world.query_one(on_output.0).unwrap(),
-                            OutputScaleFactor::Fractional(scale.0),
+                            OutputScaleFactor::Fractional(scale.output),
                         ) {
                             state.updated_outputs.push(on_output.0);
                         }
@@ -385,15 +394,17 @@ impl SurfaceEvents {
             let (scale_factor, window, window_data) = query.get().unwrap();
 
             let window = *window;
-            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
+            let x = (pending.x.max(0) as f64 * scale_factor.density()) as i32
+                + window_data.output_offset.x;
+            let y = (pending.y.max(0) as f64 * scale_factor.density()) as i32
+                + window_data.output_offset.y;
             let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0) as u16
+                (pending.width as f64 * scale_factor.density()) as u16
             } else {
                 window_data.attrs.dims.width
             };
             let height = if pending.height > 0 {
-                (pending.height as f64 * scale_factor.0) as u16
+                (pending.height as f64 * scale_factor.density()) as u16
             } else {
                 window_data.attrs.dims.height
             };
@@ -567,21 +578,22 @@ pub(super) fn update_surface_viewport(
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
-    let width = (dims.width as f64 / scale_factor.0).ceil() as i32;
+    let width = (dims.width as f64 / scale_factor.density()).ceil() as i32;
     let mut height = dims.height;
     if let Some(SurfaceRole::Toplevel(Some(toplevel))) = role {
         if let Some(d) = &toplevel.decoration.satellite {
-            let surface_width = (dims.width as f64 / scale_factor.0) as i32;
+            let surface_width = (dims.width as f64 / scale_factor.density()) as i32;
             if d.will_draw_decorations(surface_width) {
                 height = height
                     .saturating_sub(
-                        (DecorationsDataSatellite::TITLEBAR_HEIGHT as f64 * scale_factor.0) as u16,
+                        (DecorationsDataSatellite::TITLEBAR_HEIGHT as f64 * scale_factor.density())
+                            as u16,
                     )
                     .max(DecorationsDataSatellite::TITLEBAR_HEIGHT as u16);
             }
         }
     }
-    let height = (height as f64 / scale_factor.0).ceil() as i32;
+    let height = (height as f64 / scale_factor.density()).ceil() as i32;
     if width > 0 && height > 0 {
         viewport.set_destination(width, height);
     }
@@ -594,13 +606,13 @@ pub(super) fn update_surface_viewport(
         .as_mut()
         .and_then(|d| d.decoration.satellite.as_deref_mut())
     {
-        d.draw_decorations(world, width, scale_factor.0 as f32);
+        d.draw_decorations(world, width, scale_factor.density() as f32);
     }
     debug!("{} viewport: {width}x{height}", surface.id());
 
     if let Some(hints) = size_hints {
         if let Some(data) = toplevel_data {
-            update_size_hints(data, hints, scale_factor.0);
+            update_size_hints(data, hints, scale_factor.density());
         };
     }
 }
@@ -750,8 +762,17 @@ impl Event for client::wl_pointer::Event {
 
                 let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
                 let mut do_enter = || {
-                    debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
-                    server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
+                    debug!(
+                        "pointer entering {} ({serial} {})",
+                        surface.id(),
+                        scale.density()
+                    );
+                    server.enter(
+                        serial,
+                        surface,
+                        surface_x * scale.density(),
+                        surface_y * scale.density(),
+                    );
                     connection.raise_to_top(*window);
                     if !surface_is_popup {
                         state.last_hovered = Some(*window);
@@ -838,10 +859,14 @@ impl Event for client::wl_pointer::Event {
                 trace!(
                     target: "pointer_position",
                     "pointer motion {} {}",
-                    surface_x * scale.0,
-                    surface_y * scale.0
+                    surface_x * scale.density(),
+                    surface_y * scale.density()
                 );
-                server.motion(time, surface_x * scale.0, surface_y * scale.0);
+                server.motion(
+                    time,
+                    surface_x * scale.density(),
+                    surface_y * scale.density(),
+                );
             }
             Self::Button {
                 serial,
@@ -1058,7 +1083,14 @@ impl Event for client::wl_touch::Event {
                         cmd.insert_one(target, *s_factor);
                         connection.raise_to_top(*window);
                         let touch = world.get::<&WlTouch>(target).unwrap();
-                        touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
+                        touch.down(
+                            serial,
+                            time,
+                            s_surface,
+                            id,
+                            x * s_factor.density(),
+                            y * s_factor.density(),
+                        );
                     } else if let Some(&DecorationMarker { parent }) = surface.data() {
                         drop(s_query);
                         let seat = {
@@ -1079,7 +1111,7 @@ impl Event for client::wl_touch::Event {
                 else {
                     return;
                 };
-                touch.motion(time, id, x * scale.0, y * scale.0);
+                touch.motion(time, id, x * scale.density(), y * scale.density());
             }
             _ => {
                 let touch = state.world.get::<&WlTouch>(target).unwrap();
@@ -1736,7 +1768,7 @@ impl Event for zwp_tablet_tool_v2::Event {
                     .world
                     .query_one_mut::<(&TabletToolServer, Option<&SurfaceScaleFactor>)>(target)
                     .unwrap();
-                let scale = scale.map(|s| s.0).unwrap_or(1.0);
+                let scale = scale.map(|s| s.density()).unwrap_or(1.0);
                 tool.motion(x * scale, y * scale);
             }
             _ => {
