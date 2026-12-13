@@ -2,7 +2,11 @@
   description = "Xwayland outside your Wayland";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+    nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2611.tar.gz";
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # NOTE: This is not necessary for end users
     # You can omit it with `inputs.rust-overlay.follows = ""`
@@ -16,6 +20,7 @@
     {
       self,
       nixpkgs,
+      git-hooks,
       rust-overlay,
     }:
     let
@@ -72,7 +77,12 @@
           buildNoDefaultFeatures = true;
           buildFeatures = lib.optional withSystemd "systemd";
 
-          doCheck = false;
+          doCheck = true;
+          cargoTestFlags = [ "--lib" ];
+          preCheck = ''
+            export XDG_RUNTIME_DIR=$(mktemp -d)
+            export RUST_TEST_THREADS=1
+          '';
 
           env.VERGEN_GIT_DESCRIBE = finalAttrs.version;
 
@@ -107,6 +117,16 @@
       nixpkgsFor = forAllSystems (system: nixpkgs.legacyPackages.${system});
     in
     {
+      checks = forAllSystems (system: {
+        inherit (self.packages.${system}) xwayland-satellite;
+        pre-commit = git-hooks.lib.${system}.run {
+          src = ./.;
+          package = nixpkgsFor.${system}.prek;
+          hooks.nixfmt.enable = true;
+          hooks.rustfmt.enable = true;
+        };
+      });
+
       devShells = forAllSystems (
         system:
         let
@@ -116,6 +136,7 @@
         in
         {
           default = pkgs.mkShell {
+            inherit (self.checks.${system}.pre-commit) shellHook;
             packages = [
               (rust-bin.stable.latest.default.override {
                 extensions = [
@@ -123,7 +144,8 @@
                   "rust-src"
                 ];
               })
-            ];
+            ]
+            ++ self.checks.${system}.pre-commit.enabledPackages;
 
             nativeBuildInputs = [
               pkgs.rustPlatform.bindgenHook
