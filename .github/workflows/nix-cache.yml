@@ -1,0 +1,13 @@
+name: Nix cache
+on:
+  push:
+    branches: [integration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  package:
+    uses: sachahjkl/deployment-actions/.github/workflows/nix-package.yml@v6.2.0
